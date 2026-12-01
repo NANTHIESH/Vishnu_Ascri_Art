@@ -1,0 +1,618 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pixel Portrait</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { font: 12px/1.4 Consolas, "SF Mono", Menlo, monospace; color: #ddd; }
+  canvas { position: fixed; left: 0; top: 0; display: block; touch-action: none; cursor: crosshair; }
+  nav {
+    position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
+    display: flex; gap: 4px; align-items: center; padding: 6px;
+    background: rgba(0,0,0,.78); border: 1px solid rgba(255,255,255,.18); border-radius: 999px;
+    backdrop-filter: blur(12px); white-space: nowrap; max-width: calc(100vw - 16px); overflow-x: auto;
+    transition: opacity .6s ease;
+  }
+  nav.idle { opacity: 0; }
+  nav:hover, nav:focus-within { opacity: 1; }
+  button {
+    font: inherit; color: inherit; background: transparent; border: 0; border-radius: 999px;
+    padding: 6px 12px; cursor: pointer; transition: background .25s, color .25s;
+  }
+  button:hover { background: rgba(255,255,255,.12); }
+  button[aria-pressed="true"] { background: #eee; color: #000; }
+  button:focus-visible, input:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
+  .sep { width: 1px; height: 18px; background: rgba(255,255,255,.2); margin: 0 4px; flex: none; }
+  label { display: flex; align-items: center; gap: 8px; padding: 0 8px; }
+  input[type=range] { width: 100px; accent-color: #eee; }
+  #msg { position: fixed; inset: 0; display: none; place-items: center; text-align: center; padding: 24px; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Interactive black and white pixel portrait"></canvas>
+<div id="msg">This page needs WebGL2. Please open it in a recent version of Chrome, Edge, Firefox or Safari.</div>
+<nav id="ui">
+  <button data-style="0" aria-pressed="true">Boxes</button>
+  <button data-style="1" aria-pressed="false">ASCII</button>
+  <span class="sep"></span>
+  <label>Box size <input id="size" type="range" min="4" max="20" step="1" value="4"></label>
+  <span class="sep"></span>
+  <button id="motion" aria-pressed="true" title="Shortcut: M">Motion</button>
+  <button id="fit" aria-pressed="false" title="Zoom out to the whole figure (F)">Full view</button>
+  <button id="blink" title="Shortcut: B">Blink</button>
+  <button id="photo" aria-pressed="false" title="Shortcut: P">Photo</button>
+  <button id="replay" title="Shortcut: R">Replay</button>
+  <button id="full" title="Shortcut: Enter">Full screen</button>
+  <button id="save" title="Shortcut: S">Save</button>
+</nav>
+
+<script src="photo.js"></script>
+<script>
+(() => {
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false });
+if (!gl) { document.getElementById('msg').style.display = 'grid'; return; }
+
+const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// Framing boxes around the person, in 1200x1600 photo coordinates.
+const CLOSE = { x0: 292, x1: 1042, y0: 405, y1: 1150, fade: 110 };
+const FULL  = { x0: 292, x1: 1042, y0: 405, y1: 1455, fade: 90 };
+
+// Eye outlines traced from the photo: upper and lower lid, corner to corner.
+const EYES = [
+  { upper: [[562,650],[565,637],[571,630.5],[578,626.5],[586,623],[594,621.5],[601,621.5]],
+    lower: [[562,650],[570,646.5],[578,641.5],[586,634],[594,627],[601,621.5]] },
+  { upper: [[497,693],[500,684],[506.5,677.5],[515,675],[522.5,676],[526,679]],
+    lower: [[497,693],[499,697.5],[505,695],[513,689],[520,683.5],[526,679]] },
+];
+
+/* ---------- glyph atlas for the ASCII style, ordered by ink coverage ---------- */
+const AS = 48;
+function buildAtlas() {
+  const chars = [...` .'\`,:;-~_+<>i!lI?/|()1{}[]rcvunxzjftLCJUYXZO0Qoahkbdpqwm*WMB8&%$#@`];
+  const setup = c => {
+    c.font = `bold ${Math.round(AS * .95)}px Consolas, "SF Mono", Menlo, monospace`;
+    c.fillStyle = '#fff'; c.textAlign = 'center'; c.textBaseline = 'middle';
+  };
+  const t = document.createElement('canvas'); t.width = t.height = AS;
+  const g = t.getContext('2d', { willReadFrequently: true }); setup(g);
+  const ranked = chars.map(ch => {
+    g.clearRect(0, 0, AS, AS); g.fillText(ch, AS / 2, AS / 2);
+    const d = g.getImageData(0, 0, AS, AS).data;
+    let ink = 0; for (let i = 3; i < d.length; i += 4) ink += d[i];
+    return { ch, ink };
+  }).sort((a, b) => a.ink - b.ink);
+  const count = 32, max = ranked[ranked.length - 1].ink;
+  const a = document.createElement('canvas'); a.width = AS * count; a.height = AS;
+  const ag = a.getContext('2d'); setup(ag);
+  for (let i = 0; i < count; i++) {
+    const want = max * i / (count - 1);
+    const best = ranked.reduce((b, r) => Math.abs(r.ink - want) < Math.abs(b.ink - want) ? r : b);
+    ag.fillText(best.ch, i * AS + AS / 2, AS / 2);
+  }
+  return { canvas: a, count };
+}
+
+/* ---------- WebGL ---------- */
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+const uniforms = (p, names) => Object.fromEntries(names.map(n => [n, gl.getUniformLocation(p, n)]));
+
+const boxProg = program(`#version 300 es
+layout(location=0) in vec2 corner;
+layout(location=1) in vec4 pos;     // centre x, y (device px), size factor, glow
+layout(location=2) in float tone;
+uniform vec2 res;
+uniform float side, count, ascii, time, fade, alive;
+out vec2 local, uv; out float shade, half_;
+void main() {
+  float id = float(gl_InstanceID);
+  float h  = fract(sin(id * 12.9898) * 43758.5453);     // per-box random
+  float h2 = fract(h * 91.7);
+
+  // always awake: each box trembles very slightly
+  vec2 shake = vec2(sin(time * (5. + h * 4.) + h * 40.), cos(time * (4. + h2 * 5.) + h2 * 90.));
+  vec2 drift = shake * side * .055 * alive;
+
+  float s = side * pos.z * (1. + pos.w * .2 + alive * sin(time * 2.5 + h * 60.) * .025);
+  float quad = s + 2.;                          // 1px margin for smooth edges
+  local = (corner - .5) * quad;
+  half_ = s * .5;
+  vec2 p = pos.xy + drift + local;
+  gl_Position = vec4(p / res * vec2(2., -2.) + vec2(-1., 1.), 0., 1.);
+  float twinkle = sin(time * (2. + h2 * 3.) + h * 70.) * .02;
+  shade = clamp(tone + twinkle * alive + pos.w * .22, 0., 1.);
+  // in ASCII mode a changing handful of characters flips to a neighbouring glyph
+  float tick = floor(time * 7. + h * 10.);
+  float roll = fract(sin(id * 3.17 + tick * 57.31) * 24634.6345);
+  float flip = roll > .94 ? floor(fract(roll * 53.) * 7.) - 3. : 0.;
+  float idx = clamp(floor(shade * (count - 1.) + .5) + flip * step(.5, alive), 0., count - 1.);
+  uv = vec2((idx + clamp(local.x / max(s, 1.) + .5, 0., 1.)) / count, local.y / max(s, 1.) + .5);
+}`, `#version 300 es
+precision highp float;
+in vec2 local, uv; in float shade, half_;
+uniform sampler2D atlas;
+uniform float ascii, fade;
+out vec4 o;
+void main() {
+  // rounded square, anti-aliased so moving boxes glide without shimmer
+  float r = half_ * .16;
+  vec2 q = abs(local) - half_ + r;
+  float d = length(max(q, 0.)) + min(max(q.x, q.y), 0.) - r;
+  float box = clamp(.5 - d, 0., 1.);
+  float ch = texture(atlas, uv, -.4).a;
+  float inGlyph = shade * .22 + ch * min(1., shade * 1.15 + .12) * .86;
+  float g = mix(shade, inGlyph, ascii);
+  o = vec4(vec3(g), box * fade);
+}`);
+
+const photoProg = program(`#version 300 es
+layout(location=0) in vec2 corner;
+uniform vec2 res, origin, size;
+out vec2 uv;
+void main() {
+  vec2 p = origin + corner * size;
+  gl_Position = vec4(p / res * vec2(2., -2.) + vec2(-1., 1.), 0., 1.);
+  uv = corner;
+}`, `#version 300 es
+precision mediump float;
+in vec2 uv; uniform sampler2D img, matte; uniform float opacity; uniform vec2 fadeRange; out vec4 o;
+void main() {
+  float a = texture(matte, uv).r * (1. - smoothstep(fadeRange.x, fadeRange.y, uv.y));
+  o = vec4(vec3(dot(texture(img, uv).rgb, vec3(.2126, .7152, .0722))), opacity * a);
+}`);
+
+const sparkProg = program(`#version 300 es
+layout(location=0) in vec2 corner;
+uniform vec2 res, origin, size, fadeRange;
+uniform float time, dpr, fade;
+uniform sampler2D matte;
+out vec2 local; out float glow;
+float rnd(float n) { return fract(sin(n) * 43758.5453); }
+void main() {
+  float id = float(gl_InstanceID) + 1.;
+  float a = rnd(id * 12.9898), b = rnd(id * 78.233), c = rnd(id * 39.425), d = rnd(id * 93.989);
+  // slow rise with a gentle sway, wrapping from the top back to the bottom
+  vec2 p = vec2(a * res.x + sin(time * (.25 + d * .4) + c * 20.) * 14. * dpr,
+                mod(b * res.y - time * (5. + c * 14.) * dpr, res.y + 20.) - 10.);
+  float side = (2. + floor(d * d * 3.)) * dpr;            // 2 to 4 px squares
+  local = (corner - .5) * 3.;                             // room for the halo
+  vec2 q = p + local * side;
+  gl_Position = vec4(q / res * vec2(2., -2.) + vec2(-1., 1.), 0., 1.);
+  vec2 uv = (p - origin) / size;                          // hide sparks behind the person
+  float inside = step(0., uv.x) * step(uv.x, 1.) * step(0., uv.y) * step(uv.y, 1.);
+  float body = textureLod(matte, uv, 0.).r * inside * (1. - smoothstep(fadeRange.x, fadeRange.y, uv.y));
+  float twinkle = .55 + .45 * sin(time * (.8 + c * 2.2) + a * 30.);
+  glow = (.3 + .7 * c) * twinkle * (1. - smoothstep(.02, .3, body)) * fade;
+}`, `#version 300 es
+precision mediump float;
+in vec2 local; in float glow; out vec4 o;
+void main() {
+  float core = 1. - smoothstep(.42, .58, max(abs(local.x), abs(local.y)));
+  float halo = max(0., 1. - length(local) / 1.5);
+  o = vec4(1., .8, .18, glow * max(core, halo * halo * .35));
+}`);
+
+const su = uniforms(sparkProg, ['res','origin','size','fadeRange','time','dpr','fade','matte']);
+const bu = uniforms(boxProg, ['res','side','count','ascii','time','fade','alive','atlas']);
+const pu = uniforms(photoProg, ['res','origin','size','opacity','img','matte','fadeRange']);
+
+function texture(source) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  return t;
+}
+
+const quadBuf = gl.createBuffer(), posBuf = gl.createBuffer(), toneBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0,0, 1,0, 0,1, 1,1]), gl.STATIC_DRAW);
+
+const photoVao = gl.createVertexArray();
+gl.bindVertexArray(photoVao);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+const boxVao = gl.createVertexArray();
+gl.bindVertexArray(boxVao);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+for (const [loc, buffer, size] of [[1, posBuf, 4], [2, toneBuf, 1]]) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+  gl.vertexAttribDivisor(loc, 1);
+}
+
+/* ---------- lay the person out on screen and sample the photo into boxes ---------- */
+let img, matteImg, atlas, atlasTex, photoTex, matteTex;
+let N = 0, boxCss = 4, cell = 4, dpr = 1, fullView = false;
+let imgX = 0, imgY = 0, unit = 1;      // screen position and scale of 1200x1600 photo space
+let home, start, delay, off, vel, out, cover, tone, eyeBoxes, gray;
+let frameBox = CLOSE;
+
+function boxBlur(src, w, h, r) {
+  const tmp = new Float32Array(w * h), dst = new Float32Array(w * h);
+  const pass = (a, b, len, lines, step, lineStep) => {
+    for (let l = 0; l < lines; l++) {
+      const base = l * lineStep; let sum = 0;
+      for (let i = -r; i <= r; i++) sum += a[base + Math.min(len - 1, Math.max(0, i)) * step];
+      for (let i = 0; i < len; i++) {
+        b[base + i * step] = sum / (2 * r + 1);
+        sum += a[base + Math.min(len - 1, i + r + 1) * step] - a[base + Math.max(0, i - r) * step];
+      }
+    }
+  };
+  pass(src, tmp, w, h, 1, w);
+  pass(tmp, dst, h, w, w, 1);
+  return dst;
+}
+
+const clamp01 = v => v < 0 ? 0 : v > 1 ? 1 : v;
+const smooth = v => { v = clamp01(v); return v * v * (3 - 2 * v); };
+
+// black and white grade: local contrast, gentle S-curve, lifted blacks so dark hair stays visible
+function grade(lum, local) {
+  const sharp = clamp01(lum + (lum - local) * .75);
+  const v = clamp01((sharp - .02) * 1.07);
+  return .075 + .925 * (v * .55 + v * v * (3 - 2 * v) * .45);
+}
+
+/* ---------- eyelids ---------- */
+// express each lid in the eye's own axes: s runs corner to corner, n points down
+const eyes = EYES.map(({ upper, lower }) => {
+  const [ax, ay] = upper[0], [bx, by] = upper[upper.length - 1];
+  const len = Math.hypot(bx - ax, by - ay), ux = (bx - ax) / len, uy = (by - ay) / len;
+  const local = pts => pts.map(([x, y]) => [((x - ax) * ux + (y - ay) * uy) / len, -(x - ax) * uy + (y - ay) * ux]);
+  return { ax, ay, ux, uy, len, upper: local(upper), lower: local(lower) };
+});
+function curve(pts, s) {
+  let i = 1;
+  while (i < pts.length - 1 && pts[i][0] < s) i++;
+  const [s0, n0] = pts[i - 1], [s1, n1] = pts[i];
+  return n0 + (n1 - n0) * clamp01((s - s0) / (s1 - s0 || 1));
+}
+const SKIN_ABOVE = 12, SKIN_BELOW = 7;
+
+function grayAt(x, y) {      // bilinear read of the photo, x/y in 1200x1600 space
+  const px = Math.min(898.999, Math.max(0, x * .75 - .5)), py = Math.min(1198.999, Math.max(0, y * .75 - .5));
+  const x0 = px | 0, y0 = py | 0, fx = px - x0, fy = py - y0, i = y0 * 900 + x0;
+  return (gray[i] * (1 - fx) + gray[i+1] * fx) * (1 - fy) + (gray[i+900] * (1 - fx) + gray[i+901] * fx) * fy;
+}
+
+// brightness at a photo point when the eyes are closed by amount b (0 open, 1 shut)
+function eyeAt(e, x, y, b) {
+  const dx = x - e.ax, dy = y - e.ay;
+  const s = (dx * e.ux + dy * e.uy) / e.len;
+  let n = -dx * e.uy + dy * e.ux;
+  if (s <= 0 || s >= 1 || b <= 0) return grayAt(x, y);
+  const taper = Math.min(1, Math.sin(Math.PI * s) * 1.6);
+  const up = curve(e.upper, s) - 1.5 * taper, low = curve(e.lower, s) + 1.5 * taper;
+  const shut = up + (low - up) * .78;                // lids meet low, as real ones do
+  const lid = up + (shut - up) * b;                  // upper lid edge travels down
+  const under = low - (low - shut) * b;              // lower lid rises a little
+  const top = up - SKIN_ABOVE * taper, bottom = low + SKIN_BELOW * taper;
+  const lashes = 3 * taper * Math.min(1, b * 3);
+  const original = n;
+  let moved = false;
+  if (n > top && n <= lid) {                         // stretch eyelid skin and lashes downwards
+    n = top + (n - top) * (up + lashes - top) / (lid - top); moved = true;
+  } else if (n >= under && n < bottom) {
+    n = low + (n - under) * (bottom - low) / (bottom - under); moved = true;
+  }
+  const shift = n - original;
+  let v = moved ? grayAt(x - e.uy * shift, y + e.ux * shift) : grayAt(x, y);
+  const line = 1 - Math.abs(original - lid) / 2.2;   // lash line along the closing edge
+  if (line > 0) v *= 1 - .6 * line * b * taper;
+  return v;
+}
+
+function setBlink(b) {
+  for (const box of eyeBoxes) {
+    let sum = 0;
+    for (let k = 0; k < box.pts.length; k += 2) sum += eyeAt(box.eye, box.pts[k], box.pts[k+1], b);
+    tone[box.i] = grade(sum / (box.pts.length / 2), box.local) * box.light;
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, toneBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, tone);
+}
+
+function build() {
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  const W = canvas.width = Math.round(innerWidth * dpr);
+  const H = canvas.height = Math.round(innerHeight * dpr);
+  canvas.style.width = innerWidth + 'px'; canvas.style.height = innerHeight + 'px';
+
+  // centre the person; the close view keeps the eyes large enough to see them blink
+  frameBox = fullView ? FULL : CLOSE;
+  const bw = frameBox.x1 - frameBox.x0, bh = frameBox.y1 - frameBox.y0;
+  unit = Math.min(W * .98 / bw, H * .96 / bh);
+  imgX = W / 2 - (frameBox.x0 + bw / 2) * unit;
+  imgY = H / 2 - (frameBox.y0 + bh / 2) * unit;
+
+  cell = Math.max(3, Math.round(boxCss * dpr));       // whole device pixels keep boxes crisp
+  const cols = Math.ceil(W / cell), rows = Math.ceil(H / cell);
+  const gx = Math.round((W - cols * cell) / 2), gy = Math.round((H - rows * cell) / 2);
+  const all = cols * rows;
+
+  const c = document.createElement('canvas'); c.width = cols; c.height = rows;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.imageSmoothingQuality = 'high';
+  const read = source => {
+    g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, cols, rows);
+    g.setTransform(1 / cell, 0, 0, 1 / cell, -gx / cell, -gy / cell);
+    g.drawImage(source, imgX, imgY, 1200 * unit, 1600 * unit);
+    return g.getImageData(0, 0, cols, rows).data;
+  };
+  const px = read(img), matte = read(matteImg);
+
+  const lum = new Float32Array(all);
+  for (let i = 0; i < all; i++) lum[i] = (.2126 * px[i*4] + .7152 * px[i*4+1] + .0722 * px[i*4+2]) / 255;
+  const local = boxBlur(lum, cols, rows, Math.max(2, Math.round(10 * unit / cell)));
+
+  const homes = [], tones = [], covers = [];
+  eyeBoxes = [];
+  for (let gi = 0; gi < all; gi++) {
+    const x = gx + (gi % cols + .5) * cell, y = gy + (Math.floor(gi / cols) + .5) * cell;
+    const u = (x - imgX) / unit, v = (y - imgY) / unit;         // photo space
+    const a = matte[gi*4] / 255 * (matte[gi*4+3] / 255) * (1 - smooth((v - frameBox.y1 + frameBox.fade) / frameBox.fade));
+    if (a < .08) continue;                                      // background stays pure black
+    const i = tones.length, light = smooth(a * 1.1);
+    homes.push(x, y); covers.push(.4 + .6 * light);
+    tones.push(grade(lum[gi], local[gi]) * light);
+
+    for (const eye of eyes) {
+      const dx = u - eye.ax, dy = v - eye.ay;
+      const s = (dx * eye.ux + dy * eye.uy) / eye.len, n = -dx * eye.uy + dy * eye.ux;
+      const pad = cell / unit;
+      if (s * eye.len < -pad || s * eye.len > eye.len + pad || n < -26 - pad || n > 18 + pad) continue;
+      const pts = [];
+      for (let sy = 0; sy < 5; sy++) for (let sx = 0; sx < 5; sx++)
+        pts.push(u + ((sx + .5) / 5 - .5) * pad, v + ((sy + .5) / 5 - .5) * pad);
+      eyeBoxes.push({ i, eye, pts, light, local: local[gi] });
+      break;
+    }
+  }
+
+  N = tones.length;
+  home = Float32Array.from(homes); tone = Float32Array.from(tones); cover = Float32Array.from(covers);
+  start = new Float32Array(N * 2); delay = new Float32Array(N);
+  off = new Float32Array(N * 2); vel = new Float32Array(N * 2); out = new Float32Array(N * 4);
+  const far = Math.hypot(W, H);
+  for (let i = 0; i < N; i++) {
+    const x = home[i*2], y = home[i*2+1];
+    const ang = Math.random() * Math.PI * 2, r = (.15 + Math.random() * .35) * far;
+    start[i*2] = x + Math.cos(ang) * r; start[i*2+1] = y + Math.sin(ang) * r;
+    delay[i] = Math.hypot(x - W / 2, y - H * .4) / far * 1.1 + Math.random() * .35;
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, toneBuf); gl.bufferData(gl.ARRAY_BUFFER, tone, gl.DYNAMIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);  gl.bufferData(gl.ARRAY_BUFFER, out.byteLength, gl.DYNAMIC_DRAW);
+  setBlink(0); shownLid = 0;
+}
+
+/* ---------- natural blinking ---------- */
+let blinkStart = -10, nextBlink = 3.5, shownLid = 0;
+const CLOSING = .09, SHUT = .06, OPENING = .2;
+function blinkAmount() {
+  if (time >= nextBlink) {
+    blinkStart = time;
+    // people blink every few seconds at uneven intervals, sometimes twice in a row
+    nextBlink = time + (Math.random() < .18 ? .45 : 2.2 + Math.random() * 3.8);
+  }
+  const t = time - blinkStart;
+  if (t < CLOSING) return smooth(t / CLOSING);                 // quick close
+  if (t < CLOSING + SHUT) return 1;
+  const k = clamp01((t - CLOSING - SHUT) / OPENING);           // slower open
+  return (1 - k) * (1 - k);
+}
+
+/* ---------- input ---------- */
+const mouse = { x: -1e5, y: -1e5, sx: -1e5, sy: -1e5, on: false, power: 0 };
+const at = e => [e.clientX * dpr, e.clientY * dpr];
+canvas.addEventListener('pointermove', e => {
+  [mouse.x, mouse.y] = at(e);
+  if (!mouse.on) { mouse.sx = mouse.x; mouse.sy = mouse.y; mouse.on = true; }
+});
+canvas.addEventListener('pointerdown', e => {
+  const [x, y] = at(e);
+  mouse.x = mouse.sx = x; mouse.y = mouse.sy = y; mouse.on = true;
+});
+const leave = () => mouse.on = false;
+document.documentElement.addEventListener('pointerleave', leave);
+canvas.addEventListener('pointercancel', leave);
+canvas.addEventListener('pointerup', e => { if (e.pointerType !== 'mouse') leave(); });
+
+const ui = document.getElementById('ui');
+let idleTimer;
+function wake() { ui.classList.remove('idle'); clearTimeout(idleTimer); idleTimer = setTimeout(() => ui.classList.add('idle'), 3000); }
+addEventListener('pointermove', wake); addEventListener('pointerdown', wake); addEventListener('keydown', wake); wake();
+
+let clock = 0;
+const rebuild = () => { build(); clock = 10; };
+let resizeTimer;
+addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(rebuild, 120); });
+
+let style = 0, styleMix = 0;
+const styleButtons = [...document.querySelectorAll('[data-style]')];
+styleButtons.forEach(b => b.onclick = () => {
+  style = +b.dataset.style;
+  styleButtons.forEach(o => o.setAttribute('aria-pressed', o === b));
+});
+let showPhoto = false, photoMix = 0;
+const photoBtn = document.getElementById('photo');
+photoBtn.onclick = () => { showPhoto = !showPhoto; photoBtn.setAttribute('aria-pressed', showPhoto); };
+const fitBtn = document.getElementById('fit');
+fitBtn.onclick = () => { fullView = !fullView; fitBtn.setAttribute('aria-pressed', fullView); rebuild(); };
+document.getElementById('blink').onclick = () => nextBlink = time;
+let moving = true, alive = 1, drifted = 0;
+const motionBtn = document.getElementById('motion');
+motionBtn.onclick = () => { moving = !moving; motionBtn.setAttribute('aria-pressed', moving); };
+const replay = () => { clock = 0; off.fill(0); vel.fill(0); };
+document.getElementById('replay').onclick = replay;
+const fullBtn = document.getElementById('full');
+fullBtn.onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+let wantSave = false;
+document.getElementById('save').onclick = () => wantSave = true;
+const sizeInput = document.getElementById('size');
+sizeInput.oninput = () => { boxCss = +sizeInput.value; rebuild(); };
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === 'p') photoBtn.click();
+  else if (k === 'f') fitBtn.click();
+  else if (k === 'r') replay();
+  else if (k === 'm') motionBtn.click();
+  else if (k === 'b') nextBlink = time;
+  else if (k === 's') wantSave = true;
+  else if (k === 'enter' && e.target === document.body) fullBtn.click();
+  else if (k === '1' || k === '2') styleButtons[+k - 1].click();
+});
+
+/* ---------- animation ---------- */
+const STEP = 1 / 120;
+let last = performance.now(), acc = 0, time = 0;
+
+function physics(dt) {
+  const R = Math.max(110 * dpr, cell * 7), R2 = R * R;
+  const damp = Math.exp(-9 * dt), K = 70;
+  mouse.power += ((mouse.on ? 1 : 0) - mouse.power) * (1 - Math.exp(-8 * dt));
+  const follow = 1 - Math.exp(-22 * dt);
+  mouse.sx += (mouse.x - mouse.sx) * follow; mouse.sy += (mouse.y - mouse.sy) * follow;
+
+  for (let i = 0, j = 0; i < N; i++, j += 2) {
+    const x = home[j] + off[j], y = home[j+1] + off[j+1];
+    let ax = -K * off[j], ay = -K * off[j+1];
+    if (mouse.power > .01) {
+      const dx = x - mouse.sx, dy = y - mouse.sy, d2 = dx*dx + dy*dy;
+      if (d2 < R2) {
+        const d = Math.sqrt(d2) + .001, f = 1 - d / R, push = f * f * 550 * dpr * mouse.power / d;
+        ax += dx * push; ay += dy * push;
+      }
+    }
+    vel[j]   = (vel[j]   + ax * dt) * damp;
+    vel[j+1] = (vel[j+1] + ay * dt) * damp;
+    off[j]   += vel[j]   * dt;
+    off[j+1] += vel[j+1] * dt;
+  }
+}
+
+function frame(now) {
+  const dt = Math.min(.05, (now - last) / 1000); last = now;
+  time += dt; clock += dt;
+  if (!reduced) {
+    acc = Math.min(acc + dt, STEP * 4);
+    while (acc >= STEP) { physics(STEP); acc -= STEP; }
+  }
+  const ease = 1 - Math.exp(-6 * dt);
+  styleMix += (style - styleMix) * ease;
+  photoMix += ((showPhoto ? 1 : 0) - photoMix) * ease;
+  alive += ((moving ? 1 : 0) - alive) * ease;
+  drifted += dt * alive;              // sparks pause when Motion is off
+
+  const reach = 40 * dpr;
+  for (let i = 0; i < N; i++) {
+    const j = i * 2, k = i * 4;
+    let p = reduced ? 1 : (clock - delay[i]) / 1.5;
+    p = p < 0 ? 0 : p > 1 ? 1 : p;
+    const q = 1 - p, e = 1 - q * q * q * q;
+    out[k]   = start[j]   + (home[j]   - start[j])   * e + off[j];
+    out[k+1] = start[j+1] + (home[j+1] - start[j+1]) * e + off[j+1];
+    out[k+2] = p > 0 ? (.35 + .65 * e) * cover[i] : 0;
+    const moved = Math.min(1, (Math.abs(off[j]) + Math.abs(off[j+1])) / reach);
+    out[k+3] = moved * .3 + (p > 0 ? q * q * .3 : 0);
+  }
+
+  const lid = blinkAmount();
+  if (Math.abs(lid - shownLid) > .002) { setBlink(lid); shownLid = lid; }
+
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+  gl.useProgram(sparkProg); gl.bindVertexArray(photoVao);
+  gl.bindTexture(gl.TEXTURE_2D, matteTex);
+  gl.uniform1i(su.matte, 0);
+  gl.uniform2f(su.res, canvas.width, canvas.height);
+  gl.uniform2f(su.origin, imgX, imgY);
+  gl.uniform2f(su.size, 1200 * unit, 1600 * unit);
+  gl.uniform2f(su.fadeRange, (frameBox.y1 - frameBox.fade) / 1600, frameBox.y1 / 1600);
+  gl.uniform1f(su.time, drifted);
+  gl.uniform1f(su.dpr, dpr);
+  gl.uniform1f(su.fade, Math.min(1, clock / 2));
+  const sparks = Math.round(innerWidth * innerHeight / 11000);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, sparks);
+
+  gl.useProgram(boxProg); gl.bindVertexArray(boxVao);
+  gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+  const gap = Math.max(1, Math.round(cell * .14));     // black line between boxes
+  gl.uniform2f(bu.res, canvas.width, canvas.height);
+  gl.uniform1f(bu.side, cell - gap);
+  gl.uniform1f(bu.count, atlas.count);
+  gl.uniform1f(bu.ascii, styleMix);
+  gl.uniform1f(bu.time, time % 3600);
+  gl.uniform1f(bu.alive, alive);
+  gl.uniform1f(bu.fade, 1 - photoMix);
+  gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, out);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, N);
+
+  if (photoMix > .002) {
+    gl.useProgram(photoProg); gl.bindVertexArray(photoVao);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, matteTex);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, photoTex);
+    gl.uniform1i(pu.img, 0); gl.uniform1i(pu.matte, 1);
+    gl.uniform2f(pu.fadeRange, (frameBox.y1 - frameBox.fade) / 1600, frameBox.y1 / 1600);
+    gl.uniform2f(pu.res, canvas.width, canvas.height);
+    gl.uniform2f(pu.origin, imgX, imgY);
+    gl.uniform2f(pu.size, 1200 * unit, 1600 * unit);
+    gl.uniform1f(pu.opacity, photoMix);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  if (wantSave) {   // read the canvas in the same frame it was drawn
+    wantSave = false;
+    canvas.toBlob(b => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(b); a.download = 'pixel-portrait.png'; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    });
+  }
+  requestAnimationFrame(frame);
+}
+
+const load = src => new Promise((ok, fail) => {
+  const i = new Image(); i.onload = () => ok(i); i.onerror = fail; i.src = src;
+});
+Promise.all([load(window.PHOTO), load(window.MASK)]).then(([photo, matte]) => {
+  img = photo; matteImg = matte;
+  const c = document.createElement('canvas'); c.width = 900; c.height = 1200;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(img, 0, 0, 900, 1200);
+  const d = g.getImageData(0, 0, 900, 1200).data;
+  gray = new Float32Array(900 * 1200);
+  for (let i = 0; i < gray.length; i++) gray[i] = (.2126 * d[i*4] + .7152 * d[i*4+1] + .0722 * d[i*4+2]) / 255;
+  atlas = buildAtlas();
+  atlasTex = texture(atlas.canvas);
+  photoTex = texture(img);
+  matteTex = texture(matteImg);
+  build();
+  last = performance.now();
+  requestAnimationFrame(frame);
+});
+})();
+</script>
+</body>
+</html>
